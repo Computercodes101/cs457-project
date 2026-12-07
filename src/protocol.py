@@ -15,6 +15,8 @@ class Action(IntEnum):
     GUESS = 7
     END = 8
     ERROR = 9
+    SESSION = 10
+    STATE_RESUME = 11
 
 
 class ProtocolError(ValueError):

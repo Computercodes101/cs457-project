@@ -1,7 +1,15 @@
 import argparse
+import json
+from pathlib import Path
 import queue
+import re
+import secrets
 import socket
+import sys
 import threading
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.game import FLEET, fleet_cells
 from src.protocol import (
@@ -13,6 +21,7 @@ from src.protocol import (
     encode,
     label,
     port,
+    valid_coordinate,
 )
 
 
@@ -34,8 +43,9 @@ def render(ships, incoming, outgoing):
 
 
 class Client:
-    def __init__(self, connection):
+    def __init__(self, connection, alias=None):
         self.connection = connection
+        self.alias = alias or secrets.token_hex(16)
         self.events = queue.Queue()
         self.game = 0
         self.player = 0
@@ -44,6 +54,94 @@ class Client:
         self.ships = {}
         self.incoming = {}
         self.outgoing = {}
+
+    def resume(self, message):
+        """Replace local committed state with the authoritative private snapshot."""
+        try:
+            if len(message.fields) != 1:
+                raise ValueError("Expected one snapshot field")
+            state = json.loads(message.fields[0])
+            player = state["player"]
+            if player not in (1, 2) or player != self.player:
+                raise ValueError("Snapshot identity mismatch")
+            if state["state"] not in (
+                "WAITING_FOR_PLAYERS", "WAITING_FOR_SETUP", "PLAYER_TURN"
+            ) or state["turn"] not in (None, 1, 2):
+                raise ValueError("Invalid game state")
+            placements = [bytes(ship) for ship in state["ships"]]
+            ships = fleet_cells(placements, player) if placements else {}
+
+            def board(entries):
+                result = {}
+                for cell, hit in entries:
+                    if (type(cell) is not int or not 0 <= cell <= 255
+                            or not valid_coordinate(cell) or type(hit) is not bool):
+                        raise ValueError("Invalid shot history")
+                    result[cell] = "X" if hit else "o"
+                return result
+
+            incoming = board(state["incoming"])
+            outgoing = board(state["outgoing"])
+            paused = state["paused"]
+            if type(paused) is not bool:
+                raise ValueError("Invalid paused flag")
+            scores = state["scores"]
+            if not isinstance(scores, dict):
+                raise ValueError("Invalid scores")
+            for identity, score in scores.items():
+                if (identity not in ("1", "2") or type(score["hits"]) is not int
+                        or not 0 <= score["hits"] <= 17
+                        or (score["remaining"] is not None
+                            and (type(score["remaining"]) is not int
+                                 or not 0 <= score["remaining"] <= 17))):
+                    raise ValueError("Invalid score")
+            grace = state["grace_remaining"]
+            if (not isinstance(grace, dict)
+                    or any(type(value) not in (int, float) or value < 0
+                           for value in grace.values())):
+                raise ValueError("Invalid grace period")
+            if state["state"] == "PLAYER_TURN" and not ships:
+                raise ValueError("Active game requires a fleet")
+        except (ValueError, TypeError, KeyError, OverflowError) as exc:
+            raise ProtocolError("Invalid STATE_RESUME") from exc
+        self.game = message.game
+        self.incoming, self.outgoing = incoming, outgoing
+        # Preserve unsubmitted local placements for a still-connected player.
+        if placements:
+            self.placements, self.ships = placements, ships
+        for ship in self.ships.values():
+            for cell in ship:
+                ship[cell] = incoming.get(cell) == "X"
+        render(self.ships, incoming, outgoing)
+        print(f"Game {self.game}: state synchronized.")
+        for identity, score in sorted(scores.items()):
+            print(f"Player {identity}: hits {score['hits']}/17, "
+                  f"surviving cells {score['remaining']}")
+        if paused:
+            self.phase = "paused"
+            seconds = min(grace.values(), default=0)
+            print(f"Game paused. Waiting for reconnection ({seconds:.0f}s remaining).",
+                  flush=True)
+        elif state["state"] == "WAITING_FOR_PLAYERS":
+            self.phase = "waiting"
+            print("Waiting for Player 2...", flush=True)
+        elif state["state"] == "WAITING_FOR_SETUP":
+            self.phase = "ready" if placements else "setup"
+            if self.phase == "ready":
+                print("Fleet restored. Waiting for the other player's setup...", flush=True)
+            elif len(self.placements) == 5:
+                # A setup sent just as the game paused may not have committed.
+                self.send(Action.SETUP, self.placements)
+                self.phase = "ready"
+                print("Fleet resubmitted. Waiting for the other player's setup...",
+                      flush=True)
+            else:
+                self.prompt_setup()
+        else:
+            self.phase = "turn" if state["turn"] == player else "waiting"
+            print("Your Turn: enter A1-J10:" if self.phase == "turn"
+                  else f"Waiting for Player {state['turn']}...", flush=True)
+        return True
 
     def send(self, action, fields=()):
         self.connection.sendall(
@@ -143,7 +241,15 @@ class Client:
 
     def handle_message(self, message):
         fields = message.fields
-        if message.action == Action.START:
+        if message.action == Action.SESSION:
+            if (len(fields) != 2 or fields[0] not in (b"\x01", b"\x02")
+                    or fields[1] != self.alias.encode("ascii")):
+                raise ProtocolError("Invalid SESSION")
+            self.game, self.player = message.game, fields[0][0]
+            print(f"Session alias: {self.alias} (Player {self.player})", flush=True)
+        elif message.action == Action.STATE_RESUME:
+            return self.resume(message)
+        elif message.action == Action.START:
             if len(fields) != 1 or fields[0] not in (b"\x01", b"\x02"):
                 raise ProtocolError("Invalid START")
             self.game, self.player = message.game, fields[0][0]
@@ -209,7 +315,9 @@ class Client:
         return True
 
     def run(self):
-        self.send(Action.CONNECT)
+        self.send(Action.CONNECT, (self.alias.encode("ascii"),))
+        print(f"Reconnect using --alias {self.alias} after an unexpected disconnect.",
+              flush=True)
         print("Connected. Waiting for Player 2...", flush=True)
         threading.Thread(target=self.receive, daemon=True).start()
         threading.Thread(target=self.read_input, daemon=True).start()
@@ -226,9 +334,11 @@ class Client:
                 return 0
             elif event == "network_error":
                 print(f"[ERROR] Connection failed: {value}")
+                print(f"Rerun with --alias {self.alias} within the 60-second grace period.")
                 return 1
             elif event == "closed":
                 print("Server closed the connection.")
+                print(f"To resume after a drop, rerun with --alias {self.alias} within 60 seconds.")
                 return 1
 
 
@@ -238,7 +348,10 @@ def main():
         "-i", dest="hostname", required=True, help="Server DNS hostname"
     )
     parser.add_argument("-p", required=True, type=port, help="Server TCP port")
+    parser.add_argument("-a", "--alias", help="Session alias; reuse it to reconnect")
     args = parser.parse_args()
+    if args.alias is not None and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", args.alias):
+        parser.error("Alias must contain 1-64 letters, digits, _ or -")
     try:
         server_ip = socket.gethostbyname(args.hostname)
     except socket.gaierror:
@@ -253,7 +366,7 @@ def main():
             connection.settimeout(10)
             connection.connect((server_ip, args.p))
             connection.settimeout(None)
-            return Client(connection).run()
+            return Client(connection, args.alias).run()
     except KeyboardInterrupt:
         print("\nDisconnected.")
         return 0

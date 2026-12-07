@@ -62,8 +62,10 @@ def main():
         players = []
         for number in (1, 2):
             player = Session(
-                f"CLIENT {number}", "client.py", "-i", "localhost", "-p", listening_port
+                f"CLIENT {number}", "client.py", "-i", "localhost", "-p", listening_port,
+                "--alias", f"demo-player-{number}",
             )
+            player.alias = f"demo-player-{number}"
             sessions.append(player)
             players.append(player)
             player.wait_for("Connected.")
@@ -90,6 +92,24 @@ def main():
             players[active].wait_for(f"Waiting for Player {2 - active}")
             players[1 - active].wait_for("Your Turn")
         print("[DEMO] Four turns completed; both clients received every result.")
+        dropped = players[0]
+        dropped.process.terminate()
+        dropped.process.wait(timeout=10)
+        players[1].wait_for("Game paused.")
+        print("[DEMO] Client process lost unexpectedly; match paused with state retained.")
+        resumed = Session("CLIENT RESUMED", "client.py", "-i", "localhost",
+                          "-p", listening_port, "--alias", dropped.alias)
+        sessions.append(resumed)
+        resumed.wait_for("state synchronized.")
+        resumed.wait_for("Your Turn")
+        players[1].wait_for("state synchronized.")
+        players[1].wait_for("Waiting for Player 1")
+        players[0] = resumed
+        for active in (0, 1):
+            players[active].send("B1")
+            players[active].wait_for(f"Waiting for Player {2 - active}")
+            players[1 - active].wait_for("Your Turn")
+        print("[DEMO] Reconnection restored both boards and scores; two more turns completed.")
         players[0].send("quit")
         players[0].process.wait(timeout=10)
         players[1].wait_for("Opponent disconnected")
@@ -104,6 +124,8 @@ def main():
             if session.process.poll() is None:
                 session.process.terminate()
             session.process.wait(timeout=10)
+            session.process.stdin.close()
+            session.process.stdout.close()
 
 
 if __name__ == "__main__":

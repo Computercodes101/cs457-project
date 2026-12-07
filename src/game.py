@@ -16,6 +16,11 @@ class State(Enum):
     CLEANUP = "CLEANUP"
 
 
+class PlayerStatus(Enum):
+    CONNECTED = "CONNECTED"
+    TEMPORARILY_DISCONNECTED = "TEMPORARILY_DISCONNECTED"
+
+
 def fleet_cells(fields, player):
     if len(fields) != 5:
         raise ValueError("Provide exactly five ships")
@@ -76,6 +81,39 @@ class Game:
         ]
         self.transition(State.WAITING_FOR_SETUP)
         return replies
+
+    def snapshot(self, player, statuses, remaining):
+        """Return only the recipient's fleet and public shot history."""
+        def shots(shooter):
+            occupied = {
+                cell for ship in self.ships.get(3 - shooter, {}).values()
+                for cell in ship
+            }
+            return [[cell, cell in occupied]
+                    for cell in sorted(self.guesses[shooter])]
+
+        scores = {}
+        for identity in self.players:
+            scores[str(identity)] = {
+                "hits": sum(hit for _, hit in shots(identity)),
+                "remaining": sum(
+                    not hit for ship in self.ships.get(identity, {}).values()
+                    for hit in ship.values()
+                ) if identity in self.ships else None,
+            }
+        return {
+            "player": player,
+            "state": self.state.value,
+            "turn": self.turn,
+            "paused": any(status == PlayerStatus.TEMPORARILY_DISCONNECTED
+                          for status in statuses.values()),
+            "players": {str(p): status.value for p, status in statuses.items()},
+            "grace_remaining": remaining,
+            "ships": [list(ship) for ship in self.placements.get(player, ())],
+            "incoming": shots(3 - player),
+            "outgoing": shots(player),
+            "scores": scores,
+        }
 
     def handle(self, player, message):
         if message.game != self.id or message.player != player:
