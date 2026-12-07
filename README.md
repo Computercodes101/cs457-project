@@ -2,14 +2,6 @@
 
 Python 3.9+.
 
-Design documentation:
-
-- [Statement of work](docs/sprint_0_sow.md)
-- [Protocol and reconnection payloads](docs/sprint_1_protocol.md)
-- [Game and connection state diagrams](docs/sprint_1_fsm.md)
-- [Concurrency and session preservation](docs/sprint_2_concurrency.md)
-- [Message sequence diagrams](docs/sequence_diagram.md)
-
 Example usage with server and 2 clients:
 
 ```sh

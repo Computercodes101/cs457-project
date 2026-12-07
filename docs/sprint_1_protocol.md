@@ -1,134 +1,103 @@
-# Battleship wire protocol
+## Transport Layer & Packet Framing Mechanism
 
-The implementation in [protocol.py](../src/protocol.py) uses IPv4 TCP
-(`AF_INET`, `SOCK_STREAM`). Messages have a fixed binary header and delimited
-fields. STATE_RESUME carries JSON inside one field; ordinary gameplay messages
-use binary payloads.
+**Transport Protocol:** TCP
 
-## Framing and byte escaping
+**Serialization Format:** Structured JSON (or delimited text / binary - student choice)
 
-A message is an escaped header followed by zero or more escaped payload fields.
-Unescaped `0x1E` separates fields; unescaped `0x1F` ends the message. Escape
-**every field, including the header**, before adding separators:
+**Framing Rule Requirement:** TCP is a continuous byte-stream protocol without built-in message boundaries. Multiple messages sent back-to-back may arrive in a single recv() chunk (coalescing), or a single message may be split across multiple chunks (fragmentation). Your protocol blueprint must explicitly define a deterministic framing rule to delimit message boundaries on the wire.
 
-| Original byte | Wire bytes |
-| --- | --- |
-| `0x1B` | `0x1B 0x3B` |
-| `0x1E` | `0x1B 0x3E` |
-| `0x1F` | `0x1B 0x3F` |
 
-The second escape byte is the original XOR `0x20`. Other bytes pass through
-unchanged. An empty payload field still has a separating `0x1E`; a message
-with no payload has no field separator. Receivers retain partial messages and
-escape state across recv calls and decode multiple messages from one read.
-The 4096-byte limit includes escaped bytes, separators, and the terminator.
-An oversized frame, unknown action, invalid escape, or non-six-byte header
-causes ERROR code 3 and connection closure when the error can be reported.
+**Framing Rule:** Message fields are separated by ASCII Hex `1E`, and every complete message is terminated with ASCII Hex `1F`. Any printable ASCII character can be used within a field. `0x1B` acts as an escape byte, allowing `0x1E` and `0x1F` in fields if needed. Only unescaped `0x1E` separates fields; only unescaped `0x1F` ends a message. Unescape before interpreting fields. Receivers retain partial messages across reads and decode multiple messages from one read. Messages exceeding 4096 wire bytes, unknown actions, invalid escapes, and invalid headers cause ERROR and connection closure.<br> 
+<sub>I've borrowed some of this from a joke protocol I made for a CSU DevNet project recently, called [TDLP](https://app.notion.com/p/TDLP-ToDo-List-Protocol-3f8c26680a4580d2b7a1d6146a9eae2b) (the basic format is [TLON](https://app.notion.com/p/TLON-3f8c26680a4580df8807f80b26a27c53))<sub>
 
-## Header
+### Schema Specification:
 
-The unescaped header is six bytes, packed as network-byte-order `!BBI`:
+#### Header (6 bytes, 1 field):
+- Action (1 byte)
+	- Action this message is communicating
+- Game ID + Player ID (1 byte)
+	- A combo game-player id, where the first 6 bits are the game id, and the last 2 bits represents the player id. 
+		- For the server, the player id is 0 (`b00`). 
+		- Player id 3 (`b11`) can be used as a "spectator" id, allowing additional clients to view the state of the game without being able to modify it.
+- Timestamp (Unsigned 4 byte int)
+	- Time in seconds from the Unix Epoch
 
-| Field | Size | Meaning |
-| --- | --- | --- |
-| Action | 1 byte | Action code below |
-| Combined identity | 1 byte | `(game_id << 2) OR player_id` |
-| Timestamp | 4 bytes | Unsigned Unix epoch seconds, big endian |
+#### Payload Styles (Varies by action):
+- Guess
+	- Single, 1 byte field containing coordinates
+	- `GUESS` action
+- Start
+	- 1 field, assigned Player_ID
+	- `START` action
+- Setup
+	- 1 field per ship (default 5 ships)
+		- Each field contains a full ship definition as described at the bottom of this page
+	- `SETUP` action
+- Turn End
+	- 2 fields
+		- 1: 2 bytes, indicating HIT or MISS and coordinates
+			- 1: `b00000000` for MISS or `b00000001` for HIT
+			- 2: Coordinates
+		- 2: Player_ID of which player's turn it is now
+	- `TURN_END` action
+- Game End
+	- 1 field for winning Player_ID, 1 field per winning player's ship, then repeated for the loosing player
+		- 1: Winner's Player_ID
+		- 2-6: Winner's ships, as a full ship definition (assuming default 5 ships)
+		- 7: Looser's Player_ID
+		- 8-12: Looser's ships, as a full ship definition (assuming default 5 ships)
+	- `END` action
+- Error
+	- 2 fields for error id (1 byte) and error message (unspecified ASCII)
+	- `ERROR` action
+- Connect
+	- 1 field containing the ASCII alias used to join or recover a session
+	- Alias matches `[A-Za-z0-9_-]{1,64}`; the client accepts `-a` / `--alias` and generates and prints a random alias when omitted
+	- CONNECT always uses zero game/player header IDs, including reconnection; no payload is also accepted with a server-generated alias
+	- `CONNECT` action
+- Session
+	- 2 fields: assigned Player_ID (1 byte), then ASCII alias
+	- The header supplies the Game_ID; subsequent requests must use the assigned IDs
+	- `SESSION` action
+- State Resume
+	- 1 ASCII JSON field containing the recipient's authoritative state
+	- `player`: recipient's Player_ID
+	- `state`: preserved game phase; `turn`: active Player_ID or null before both fleets are ready
+	- `paused`: true while any registered player is temporarily disconnected
+	- `players`: Player_ID strings mapped to CONNECTED or TEMPORARILY_DISCONNECTED
+	- `grace_remaining`: disconnected Player_ID strings mapped to remaining grace seconds
+	- `ships`: recipient's five `[ship_id, start, end]` integer lists, or empty before accepted setup
+	- `incoming` and `outgoing`: shot results as `[coordinate, hit_boolean]` pairs
+	- `scores`: Player_ID strings mapped to `hits` and `remaining` ship cells (remaining is null before accepted setup)
+	- Enemy ship positions are not included; JSON is escaped and framed like every other payload field
+	- `STATE_RESUME` action
+- No Payload
+	- `DISCONNECT` action
 
-Player IDs are 1 and 2; server headers use player 0. Player 3 is reserved;
-spectators are not implemented. Game IDs cycle from 1 to 63 after cleanup.
-CONNECT always uses game/player IDs 0, including reconnection. SESSION supplies
-the assigned IDs; subsequent client requests must match that connection.
-Timestamps are metadata, not reconnection credentials or grace-period clocks.
-
-## Actions and payloads
-
-| Action | Code | Direction | Payload fields, in order |
+#### Actions
+| Action | Byte Representation | Direction | Purpose |
 | --- | --- | --- | --- |
-| CONNECT | `0x01` | Client to server | One ASCII alias; zero fields accepted for a generated alias |
-| DISCONNECT | `0x02` | Client to server | None; intentional leave aborts the game |
-| START | `0x03` | Server to each client | Assigned player ID, one byte |
-| SETUP | `0x04` | Client to server | Five fields, each a three-byte ship definition |
-| TURN_END | `0x05` | Server to both | Result `[hit_flag, coordinate]`; next-player ID, one byte |
-| GUESS | `0x07` | Client to server | Coordinate, one byte |
-| END | `0x08` | Server to both | Winner ID; five winning ships; loser ID; five losing ships |
-| ERROR | `0x09` | Server to client | Error code, one byte; ASCII description |
-| SESSION | `0x0A` | Server to connecting client | Assigned player ID, one byte; ASCII alias |
-| STATE_RESUME | `0x0B` | Server to each connected client | One ASCII JSON snapshot field |
+| CONNECT | `b00000001` | Client -> Server | Request to join or recover a game using an alias |
+| DISCONNECT | `b00000010` | Client -> Server | Intentional disconnect |
+| START | `b00000011` | Server -> Client | Game starting, server assigns player numbers and awaits client setup |
+| SETUP | `b00000100` | Client -> Server | Client tells server of decided ship placements |
+| TURN_END | `b00000101` | Server -> Clients | Server notifies clients of a HIT or MISS and coordinates, and specifies which player's turn it is now |
+| GUESS | `b00000111` | Client -> Server | Client's guess for enemy ship position |
+| END | `b00001000` | Server -> Clients | Server broadcasts game outcome |
+| ERROR | `b00001001` | Server -> Client | Invalid move or malformed message |
+| SESSION | `b00001010` | Server -> Client | Confirm assigned player ID and alias |
+| STATE_RESUME | `b00001011` | Server -> Clients | Synchronize private state after a disconnect or reconnection |
 
-Hit flag 0 means MISS; 1 means HIT. The first TURN_END has an **empty result
-field** and announces the first-ready player. Later TURN_ENDs describe the
-other player relative to the next-player ID. The final shot sends TURN_END
-and then END. END has twelve payload fields and reveals both fleets.
+**Coordinates:** A single byte, with bits 1-4 representing X and bits 5-8 representing Y. A classic battleship game uses a 10x10 board, and this will allow up to a 16x16 board. <br>
+**Ship IDs:** A single byte, with bit 1-2 representing Player ID, and bits 3-5 representing the ship type. Padded to 1 full byte to suit TCP.
+- A full ship definition can be represented in 3 bytes:
+	- 1: Ship ID
+	- 2: Start Coordinates
+	- 3: End Coordiantes
 
-## Coordinates and ships
 
-Coordinates are zero-based: X is the low nibble and Y the high nibble.
-`coordinate = (y << 4) OR x`. A1 is `0x00`, J10 is `0x99`; only the 10-by-10
-board is accepted even though the format can encode larger coordinates.
+**Connection Recovery:** Unexpected EOF, ConnectionResetError, BrokenPipeError, or another socket failure marks the player TEMPORARILY_DISCONNECTED and reserves their seat for 60 seconds from detection. The game phase, fleets, scores, readiness, and active turn remain unchanged. Connected peers receive STATE_RESUME with `paused: true`; SETUP and GUESS are rejected with ERROR code 2 while paused.
 
-A ship definition is `[ship_id, start_coordinate, end_coordinate]`.
-`ship_id = (ship_type << 2) OR player_id`. Types 1 through 5 have lengths
-5, 4, 3, 3, and 2. Ships must be straight, in bounds, non-overlapping, and
-include each type exactly once. Either endpoint order is accepted.
+Rerunning the client with the same `--alias` sends CONNECT with that alias. Before the deadline, the server attaches the replacement socket, cancels the player's timer, and sends SESSION to the returning client followed by private STATE_RESUME messages to every connected client. An already-connected alias is rejected; unrelated aliases cannot take reserved seats. Aliases identify sessions and are not authenticated accounts. If both players disconnect, both must return before play resumes; expiry of either deadline aborts the room.
 
-## Connection and reconnection handshake
-
-1. CONNECT supplies an alias matching `[A-Za-z0-9_-]{1,64}`. The CLI accepts
-   `-a`/`--alias`; when omitted it generates and prints a random alias.
-2. A new alias takes a free seat and receives SESSION immediately. When both
-   seats are registered, START requests fleet setup from both players.
-3. If an alias owns a temporarily disconnected seat and its grace period has
-   not expired, the server reattaches the new socket, cancels the timer, and
-   sends SESSION followed by STATE_RESUME to every connected client.
-4. An already-connected alias is rejected. A different alias cannot take a
-   reserved seat. An alias is a session identifier, not an authenticated account.
-
-Unexpected EOF, ConnectionResetError, BrokenPipeError, or another socket failure
-starts a 60-second grace period when detected by the server. The game is paused
-without altering its phase or turn. A peer receives a paused STATE_RESUME;
-the dropped connection cannot receive notifications until it reconnects. Both
-players must be connected before SETUP or GUESS is accepted. Expiry of either
-player's deadline aborts the room. Expired sessions cannot resume; subsequent
-connections can join a new game. Explicit DISCONNECT aborts immediately.
-
-## STATE_RESUME schema
-
-Each recipient receives their own snapshot. Enemy fleet coordinates are absent.
-
-| JSON key | Value |
-| --- | --- |
-| `player` | Recipient's player ID, 1 or 2 |
-| `state` | Preserved FSM phase: WAITING_FOR_PLAYERS, WAITING_FOR_SETUP, or PLAYER_TURN |
-| `turn` | Active player ID, or null before both fleets are ready |
-| `paused` | True while any registered player is temporarily disconnected |
-| `players` | Player ID strings mapped to CONNECTED or TEMPORARILY_DISCONNECTED |
-| `grace_remaining` | Disconnected player ID strings mapped to remaining seconds |
-| `ships` | Recipient's five `[ship_id, start, end]` integer lists; empty before accepted setup |
-| `incoming` | Opponent's shots at the recipient as `[coordinate, hit_boolean]` pairs |
-| `outgoing` | Recipient's shots as `[coordinate, hit_boolean]` pairs |
-| `scores` | Player ID strings mapped to `hits` and `remaining` ship cells; remaining is null before setup |
-
-Snapshots use the same framing and escaping as other messages. The client
-replaces committed local state, renders both boards and scores, and selects
-the correct setup, paused, waiting, or active-turn prompt. Submitted fleets
-are restored without another SETUP. Unsubmitted partial placements remain
-only in a running client; a restarted client must enter them again. A full
-local fleet whose SETUP was rejected during a pause is resubmitted after
-reconnection when the server still needs it. No history of accepted moves
-must be replayed by the client.
-
-## Errors
-
-| Code | Meaning | Client behavior |
-| --- | --- | --- |
-| 1 | Room full, reserved seats, or alias already connected | Exit; retry later with the correct alias |
-| 2 | Invalid setup, action, identity, turn, coordinate, repeat shot, or paused game | Keep connection; correct the request or wait |
-| 3 | Malformed protocol | Exit; server closes this socket |
-| 4 | Intentional leave or grace-period expiry | Exit; room is aborted and cleared |
-
-Closing an established socket after a protocol error also invokes temporary
-disconnect handling; it does not allow a malformed client to delete a match.
-Transport failures may prevent delivery of ERROR itself.
-
-See the [FSM](sprint_1_fsm.md) and [sequences](sequence_diagram.md).
+The client restores accepted placements and shot results from STATE_RESUME and displays both scores and the active turn. Unsubmitted partial placements exist only in the running client and must be reentered after restarting it. State is held in server memory and cannot survive a server restart. Expiry or explicit DISCONNECT sends ERROR code 4 to connected clients and clears the room. Error code 1 rejects a full room or duplicate active alias; error code 3 closes a malformed connection.
