@@ -1,12 +1,12 @@
 import argparse
 import json
-from pathlib import Path
 import queue
 import re
 import secrets
 import socket
 import sys
 import threading
+from pathlib import Path
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -65,7 +65,9 @@ class Client:
             if player not in (1, 2) or player != self.player:
                 raise ValueError("Snapshot identity mismatch")
             if state["state"] not in (
-                "WAITING_FOR_PLAYERS", "WAITING_FOR_SETUP", "PLAYER_TURN"
+                "WAITING_FOR_PLAYERS",
+                "WAITING_FOR_SETUP",
+                "PLAYER_TURN",
             ) or state["turn"] not in (None, 1, 2):
                 raise ValueError("Invalid game state")
             placements = [bytes(ship) for ship in state["ships"]]
@@ -74,8 +76,12 @@ class Client:
             def board(entries):
                 result = {}
                 for cell, hit in entries:
-                    if (type(cell) is not int or not 0 <= cell <= 255
-                            or not valid_coordinate(cell) or type(hit) is not bool):
+                    if (
+                        type(cell) is not int
+                        or not 0 <= cell <= 255
+                        or not valid_coordinate(cell)
+                        or type(hit) is not bool
+                    ):
                         raise ValueError("Invalid shot history")
                     result[cell] = "X" if hit else "o"
                 return result
@@ -89,16 +95,23 @@ class Client:
             if not isinstance(scores, dict):
                 raise ValueError("Invalid scores")
             for identity, score in scores.items():
-                if (identity not in ("1", "2") or type(score["hits"]) is not int
-                        or not 0 <= score["hits"] <= 17
-                        or (score["remaining"] is not None
-                            and (type(score["remaining"]) is not int
-                                 or not 0 <= score["remaining"] <= 17))):
+                if (
+                    identity not in ("1", "2")
+                    or type(score["hits"]) is not int
+                    or not 0 <= score["hits"] <= 17
+                    or (
+                        score["remaining"] is not None
+                        and (
+                            type(score["remaining"]) is not int
+                            or not 0 <= score["remaining"] <= 17
+                        )
+                    )
+                ):
                     raise ValueError("Invalid score")
             grace = state["grace_remaining"]
-            if (not isinstance(grace, dict)
-                    or any(type(value) not in (int, float) or value < 0
-                           for value in grace.values())):
+            if not isinstance(grace, dict) or any(
+                type(value) not in (int, float) or value < 0 for value in grace.values()
+            ):
                 raise ValueError("Invalid grace period")
             if state["state"] == "PLAYER_TURN" and not ships:
                 raise ValueError("Active game requires a fleet")
@@ -115,32 +128,45 @@ class Client:
         render(self.ships, incoming, outgoing)
         print(f"Game {self.game}: state synchronized.")
         for identity, score in sorted(scores.items()):
-            print(f"Player {identity}: hits {score['hits']}/17, "
-                  f"surviving cells {score['remaining']}")
+            print(
+                f"Player {identity}: hits {score['hits']}/17, "
+                f"surviving cells {score['remaining']}"
+            )
         if paused:
             self.phase = "paused"
             seconds = min(grace.values(), default=0)
-            print(f"Game paused. Waiting for reconnection ({seconds:.0f}s remaining).",
-                  flush=True)
+            print(
+                f"Game paused. Waiting for reconnection ({seconds:.0f}s remaining).",
+                flush=True,
+            )
         elif state["state"] == "WAITING_FOR_PLAYERS":
             self.phase = "waiting"
             print("Waiting for Player 2...", flush=True)
         elif state["state"] == "WAITING_FOR_SETUP":
             self.phase = "ready" if placements else "setup"
             if self.phase == "ready":
-                print("Fleet restored. Waiting for the other player's setup...", flush=True)
+                print(
+                    "Fleet restored. Waiting for the other player's setup...",
+                    flush=True,
+                )
             elif len(self.placements) == 5:
                 # A setup sent just as the game paused may not have committed.
                 self.send(Action.SETUP, self.placements)
                 self.phase = "ready"
-                print("Fleet resubmitted. Waiting for the other player's setup...",
-                      flush=True)
+                print(
+                    "Fleet resubmitted. Waiting for the other player's setup...",
+                    flush=True,
+                )
             else:
                 self.prompt_setup()
         else:
             self.phase = "turn" if state["turn"] == player else "waiting"
-            print("Your Turn: enter A1-J10:" if self.phase == "turn"
-                  else f"Waiting for Player {state['turn']}...", flush=True)
+            print(
+                "Your Turn: enter A1-J10:"
+                if self.phase == "turn"
+                else f"Waiting for Player {state['turn']}...",
+                flush=True,
+            )
         return True
 
     def send(self, action, fields=()):
@@ -242,8 +268,11 @@ class Client:
     def handle_message(self, message):
         fields = message.fields
         if message.action == Action.SESSION:
-            if (len(fields) != 2 or fields[0] not in (b"\x01", b"\x02")
-                    or fields[1] != self.alias.encode("ascii")):
+            if (
+                len(fields) != 2
+                or fields[0] not in (b"\x01", b"\x02")
+                or fields[1] != self.alias.encode("ascii")
+            ):
                 raise ProtocolError("Invalid SESSION")
             self.game, self.player = message.game, fields[0][0]
             print(f"Session alias: {self.alias} (Player {self.player})", flush=True)
@@ -316,8 +345,10 @@ class Client:
 
     def run(self):
         self.send(Action.CONNECT, (self.alias.encode("ascii"),))
-        print(f"Reconnect using --alias {self.alias} after an unexpected disconnect.",
-              flush=True)
+        print(
+            f"Reconnect using --alias {self.alias} after an unexpected disconnect.",
+            flush=True,
+        )
         print("Connected. Waiting for Player 2...", flush=True)
         threading.Thread(target=self.receive, daemon=True).start()
         threading.Thread(target=self.read_input, daemon=True).start()
@@ -334,11 +365,15 @@ class Client:
                 return 0
             elif event == "network_error":
                 print(f"[ERROR] Connection failed: {value}")
-                print(f"Rerun with --alias {self.alias} within the 60-second grace period.")
+                print(
+                    f"Rerun with --alias {self.alias} within the 60-second grace period."
+                )
                 return 1
             elif event == "closed":
                 print("Server closed the connection.")
-                print(f"To resume after a drop, rerun with --alias {self.alias} within 60 seconds.")
+                print(
+                    f"To resume after a drop, rerun with --alias {self.alias} within 60 seconds."
+                )
                 return 1
 
 

@@ -2,13 +2,13 @@
 
 import argparse
 import json
-from pathlib import Path
 import re
 import secrets
 import socket
 import sys
 import threading
 import time
+from pathlib import Path
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -40,8 +40,10 @@ class Server:
         connection.sendall(encode(message))
 
     def error(self, connection, code, text):
-        self.send(connection, self.game.message(
-            Action.ERROR, (bytes([code]), text.encode("ascii"))))
+        self.send(
+            connection,
+            self.game.message(Action.ERROR, (bytes([code]), text.encode("ascii"))),
+        )
 
     def dispatch(self, replies, terminal=False):
         disconnected = False
@@ -61,12 +63,16 @@ class Server:
             self.broadcast_state()
 
     def broadcast_state(self):
-        remaining = {str(p): max(0, deadline - time.monotonic())
-                     for p, deadline in self.deadlines.items()}
+        remaining = {
+            str(p): max(0, deadline - time.monotonic())
+            for p, deadline in self.deadlines.items()
+        }
         for player in list(self.clients):
             state = self.game.snapshot(player, self.statuses, remaining)
             payload = json.dumps(state, separators=(",", ":")).encode("ascii")
-            self.dispatch([(player, self.game.message(Action.STATE_RESUME, (payload,)))])
+            self.dispatch(
+                [(player, self.game.message(Action.STATE_RESUME, (payload,)))]
+            )
 
     def mark_disconnected(self, player, connection, notify=True):
         """Caller holds the lock; stale socket threads cannot detach a new peer."""
@@ -77,20 +83,27 @@ class Server:
         self.statuses[player] = PlayerStatus.TEMPORARILY_DISCONNECTED
         deadline = time.monotonic() + self.grace_period
         self.deadlines[player] = deadline
-        timer = threading.Timer(self.grace_period, self.expire,
-                                args=(self.game, player, deadline))
+        timer = threading.Timer(
+            self.grace_period, self.expire, args=(self.game, player, deadline)
+        )
         timer.daemon = True
         self.timers[player] = timer
         timer.start()
-        print(f"[SESSION] Player {player} temporarily disconnected; "
-              f"holding game for {self.grace_period:g}s", flush=True)
+        print(
+            f"[SESSION] Player {player} temporarily disconnected; "
+            f"holding game for {self.grace_period:g}s",
+            flush=True,
+        )
         if notify:
             self.broadcast_state()
 
     def expire(self, session, player, deadline):
         with self.lock:
-            if (session is self.game and self.deadlines.get(player) == deadline
-                    and time.monotonic() >= deadline):
+            if (
+                session is self.game
+                and self.deadlines.get(player) == deadline
+                and time.monotonic() >= deadline
+            ):
                 self.abort("Reconnection grace period expired; game aborted")
 
     def cleanup(self):
@@ -107,17 +120,26 @@ class Server:
         self.game = Game(self.game.id % 63 + 1)
 
     def abort(self, reason):
-        self.dispatch([(0, self.game.message(
-            Action.ERROR, (b"\x04", reason.encode("ascii"))))], terminal=True)
+        self.dispatch(
+            [(0, self.game.message(Action.ERROR, (b"\x04", reason.encode("ascii"))))],
+            terminal=True,
+        )
         self.cleanup()
 
     def register(self, connection, message):
-        if (message.action != Action.CONNECT or message.player or message.game
-                or len(message.fields) > 1):
+        if (
+            message.action != Action.CONNECT
+            or message.player
+            or message.game
+            or len(message.fields) > 1
+        ):
             raise ProtocolError("First message must be CONNECT with zero IDs")
         try:
-            alias = (message.fields[0].decode("ascii") if message.fields
-                     else secrets.token_hex(16))
+            alias = (
+                message.fields[0].decode("ascii")
+                if message.fields
+                else secrets.token_hex(16)
+            )
         except UnicodeDecodeError as exc:
             raise ProtocolError("Alias must be ASCII") from exc
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", alias):
@@ -129,20 +151,36 @@ class Server:
         if returning:
             player = self.aliases[alias]
             if player in self.clients:
-                self.error(connection, 1, "Alias is already connected; try again after disconnect")
+                self.error(
+                    connection,
+                    1,
+                    "Alias is already connected; try again after disconnect",
+                )
                 return None
             self.timers.pop(player).cancel()
             del self.deadlines[player]
         else:
             if len(self.aliases) >= 2:
-                self.error(connection, 1, "Server full; disconnected players retain their seats")
+                self.error(
+                    connection,
+                    1,
+                    "Server full; disconnected players retain their seats",
+                )
                 return None
             player = next(p for p in (1, 2) if p not in self.aliases.values())
             self.aliases[alias] = player
         self.clients[player] = connection
         self.statuses[player] = PlayerStatus.CONNECTED
-        self.dispatch([(player, self.game.message(
-            Action.SESSION, (bytes([player]), alias.encode("ascii"))))])
+        self.dispatch(
+            [
+                (
+                    player,
+                    self.game.message(
+                        Action.SESSION, (bytes([player]), alias.encode("ascii"))
+                    ),
+                )
+            ]
+        )
         if returning:
             self.broadcast_state()
         else:
@@ -172,22 +210,33 @@ class Server:
                             if player is None:
                                 return
                             session = self.game
-                        elif (session is not self.game
-                              or self.clients.get(player) is not connection):
+                        elif (
+                            session is not self.game
+                            or self.clients.get(player) is not connection
+                        ):
                             return
                         elif message.action == Action.DISCONNECT:
-                            if (message.fields or message.game != session.id
-                                    or message.player != player):
+                            if (
+                                message.fields
+                                or message.game != session.id
+                                or message.player != player
+                            ):
                                 raise ProtocolError("Invalid DISCONNECT")
-                            self.abort("Opponent disconnected intentionally; game aborted")
+                            self.abort(
+                                "Opponent disconnected intentionally; game aborted"
+                            )
                             return
                         else:
                             try:
                                 if self.deadlines:
-                                    raise ValueError("Game paused; waiting for reconnection")
+                                    raise ValueError(
+                                        "Game paused; waiting for reconnection"
+                                    )
                                 replies = self.game.handle(player, message)
-                                self.dispatch(replies, terminal=(
-                                    self.game.state == State.GAME_OVER))
+                                self.dispatch(
+                                    replies,
+                                    terminal=(self.game.state == State.GAME_OVER),
+                                )
                             except ValueError as exc:
                                 self.error(connection, 2, str(exc))
                             if self.game.state == State.GAME_OVER:
@@ -217,8 +266,11 @@ class Server:
             try:
                 while True:
                     connection, address = listener.accept()
-                    threading.Thread(target=self.serve_client,
-                                     args=(connection, address), daemon=True).start()
+                    threading.Thread(
+                        target=self.serve_client,
+                        args=(connection, address),
+                        daemon=True,
+                    ).start()
             finally:
                 with self.lock:
                     self.cleanup()
